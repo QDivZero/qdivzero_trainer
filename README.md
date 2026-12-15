@@ -74,8 +74,41 @@ with connect() as model:
 
 Omit `new_classes` for original class IDs. Each image accepts a path or
 JPEG/PNG bytes and a list of `(class_id, center_x, center_y, width, height)`
-annotations with normalized coordinates. YOLO exports contain `yolo.pt`;
-`load`, `predict` and `transform_layer` currently require a text model.
+annotations with normalized coordinates. `predict` and `transform_layer`
+currently require a text model.
+
+### Load YOLO weights or resume a run
+
+Use a **fresh managed YOLO trainer** with checkpoint storage enabled.
+`QDIVZERO_BASE_MODEL` is still the trainer name. Choose one source per
+session, before training or saving:
+
+```python
+with connect() as model:
+    model.load("./best.pt")
+    # Alternatives to the line above:
+    # model.open_model(task="yolo", model="Ultralytics/YOLO26n")
+    # model.open_model(task="yolo", model="SPatel02/pothole-detection-yolo11", filename="best.pt")
+    # model.load(checkpoint.id)               # new optimizer
+    # model.load(checkpoint.id, resume=True)  # restore optimizer and adapters
+    result = model.train_step(images=images, labels=labels, learning_rate=1e-4)
+    print(result["loss"])
+    saved = model.save("next-step", download_to="./checkpoints")
+```
+
+Use the bundled option on a trainer deployed with YOLO26n. For other public
+Hugging Face repositories, the gateway pins a revision; specify `filename`
+if there are multiple detection files. The client downloads the selected
+file to temporary storage and uploads it like a local `.pt` (512 MiB maximum).
+The trainer checks its SHA-256 before loading. See the [complete script](examples/yolo_load.py).
+
+Managed checkpoints require a matching trainer model, revision and file.
+Weights-only loading starts from the merged `yolo.pt` with the detector's
+full class IDs. To add new classes, call `open_model(task="yolo",
+new_classes=[...])` before loading weights. `resume=True` requires a managed
+checkpoint with training state and restores the original class mapping.
+Older exports and local files support weights only. Resume does not restore
+your dataset position; choose the next batch in your own training loop.
 
 ## Layer replacement
 

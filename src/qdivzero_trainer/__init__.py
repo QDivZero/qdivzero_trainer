@@ -44,6 +44,8 @@ class TrainingClient:
         self._session = None
         self._heartbeat_at = 0.0
         self._detector = None
+        self._load_failed = False
+        self._source_selected = False
 
     def __enter__(self):
         return self
@@ -86,23 +88,48 @@ class TrainingClient:
         }
         return self._create("replace_layer", replacement=replacement)
 
-    def open_model(self, *, task: str = "text", new_classes: list[str] | None = None):
+    def open_model(self, *, task: str = "text", new_classes: list[str] | None = None,
+                   model: str | None = None, filename: str | None = None):
         """Open the deployed model. YOLO labels index new_classes when supplied."""
+        if self.model_id is not None:
+            raise RuntimeError("this client already has a model")
+        if filename is not None and not model:
+            raise ValueError("filename requires a Hugging Face model")
         if task == "yolo":
-            from ._yolo import Detector
+            from ._yolo import Detector, download_hf
 
             detector = Detector(new_classes)
-            train_base = not new_classes
-            metadata = {"yolo_new_classes": json.dumps(new_classes)} if new_classes else {}
-            self._create("create_model", user_metadata=metadata, lora_config={
-                "rank": 8, "train_mlp": train_base, "train_attn": train_base, "train_unembed": train_base,
-            })
-            self._detector = detector
-            detector.bind(self._post("get_info", model_id=self.model_id)["model_data"])
+            if model is not None:
+                source = self._post("resolve_yolo", model=model, filename=filename or "")
+                if not source.get("bundled"):
+                    with tempfile.TemporaryDirectory() as folder:
+                        path = Path(folder) / "model.pt"
+                        download_hf(self._http, source, path)
+                        self._open_detector(detector)
+                        self.load(path)
+                    return self
+            info = self._open_detector(detector)
+            if model is not None and info.get("model_name") != source["model"]:
+                self._load_failed = True
+                raise ValueError("select a trainer deployed with the bundled YOLO model")
+            self._source_selected = model is not None
             return self
-        if task != "text" or new_classes is not None:
+        if task != "text" or new_classes is not None or model is not None:
             raise ValueError("use task='text' or task='yolo' (optionally with new_classes)")
         return self._create("create_model", model_role="supervised", lora_config={"rank": 0})
+
+    def _open_detector(self, detector):
+        train_base = not detector.names
+        metadata = {"yolo_new_classes": json.dumps(detector.names)} if detector.names else {}
+        self._create("create_model", user_metadata=metadata, lora_config={
+            "rank": 8, "train_mlp": train_base, "train_attn": train_base, "train_unembed": train_base,
+        })
+        self._detector = detector
+        self._load_failed = True
+        info = self._post("get_info", model_id=self.model_id)["model_data"]
+        detector.bind(info)
+        self._load_failed = False
+        return info
 
     def _create(self, operation, **payload):
         if self.model_id is not None:
@@ -120,6 +147,8 @@ class TrainingClient:
         return self
 
     def _model_request(self, operation, **payload):
+        if self._load_failed:
+            raise RuntimeError("model load failed; start a fresh session")
         if self.model_id is None:
             raise RuntimeError("call open_model or replace_layer first")
         self._sequence += 1
@@ -130,6 +159,8 @@ class TrainingClient:
                    images: list[bytes | str | Path] | None = None, learning_rate: float = 1e-3):
         """Train on tokens or images. YOLO labels are per-image lists of (class, cx, cy, w, h)."""
         if self._detector is not None:
+            if self._load_failed:
+                raise RuntimeError("model load failed; start a fresh session")
             if tokens is not None or not images or not labels:
                 raise ValueError("YOLO requires images and labels")
             if not math.isfinite(learning_rate) or learning_rate <= 0:
@@ -177,16 +208,48 @@ class TrainingClient:
             raise CheckpointDownloadError(checkpoint) from exc
         return Checkpoint(checkpoint.id, path, local_path)
 
-    def load(self, checkpoint_id: str) -> None:
-        """Restore into a freshly opened model with the same architecture."""
-        if self._detector is not None:
-            raise RuntimeError("YOLO checkpoints are downloadable exports, not resumable sessions")
-        if self._sequence:
+    def load(self, checkpoint_id: str | Path, *, resume: bool = False) -> None:
+        """Load managed state or a local YOLO .pt. Set resume for YOLO optimizer state."""
+        if self._sequence or self._source_selected or self._load_failed:
             raise RuntimeError("load must be the first operation on a fresh model")
-        checkpoint_id = str(UUID(checkpoint_id))
-        result = self._model_request("restore_checkpoint", checkpoint_id=checkpoint_id)
-        if result.get("checkpoint_id") != checkpoint_id or result.get("type") != "load_weights":
-            raise ValueError("unexpected checkpoint restore result")
+        path = Path(checkpoint_id) if str(checkpoint_id).lower().endswith(".pt") else None
+        if path is not None:
+            if resume:
+                raise ValueError("resume requires a managed YOLO training checkpoint")
+            if not 0 < path.stat().st_size <= 512 << 20:
+                raise ValueError("expected a non-empty .pt file up to 512 MiB")
+        else:
+            checkpoint_id = str(UUID(str(checkpoint_id)))
+            if self.model_id is None:
+                meta = self._http.get(f"checkpoints/{checkpoint_id}/archive").raise_for_status().json()
+                if meta.get("id") != checkpoint_id or not meta.get("yolo"):
+                    raise RuntimeError("open the matching text model before loading its checkpoint")
+        if self.model_id is None:
+            self.open_model(task="yolo")
+        if self._detector is None and (path is not None or resume):
+            raise ValueError("local weights and resume=True require a YOLO detector")
+        options = {}
+        try:
+            if self._detector is not None:
+                options["yolo_mode"] = "resume" if resume else "weights"
+                if path is not None:
+                    from ._yolo import upload_weights
+
+                    checkpoint_id = upload_weights(self, path)
+                    options["yolo_mode"] = "import"
+            result = self._model_request("restore_checkpoint", checkpoint_id=checkpoint_id, **options)
+            if result.get("checkpoint_id") != checkpoint_id or result.get("type") != "load_weights":
+                raise ValueError("unexpected checkpoint restore result")
+            if self._detector is not None:
+                info = self._post("get_info", model_id=self.model_id)["model_data"]
+                if resume and info.get("yolo_new_classes"):
+                    if self._detector.names and self._detector.names != info["yolo_new_classes"]:
+                        raise ValueError("restored class layout differs from requested classes")
+                    self._detector.names = info["yolo_new_classes"]
+                self._detector.bind(info)
+        except Exception:
+            self._load_failed = True
+            raise
 
     def stream(self, checkpoint_id: str, *, chunk_size: int = 1024 * 1024) -> Iterator[bytes]:
         """Yield archive bytes. Integrity is confirmed only when iteration finishes."""

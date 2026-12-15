@@ -113,8 +113,22 @@ could describe two objects in `warehouse/images/train/scene.jpg`:
 Train only the new class outputs. The gateway appends new names after the
 original classes. The SDK maps local IDs to the new outputs automatically.
 
+### Example 3: start from weights or resume training
+
+Choose **one** command for [yolo_load.py](yolo_load.py). Use a dataset
+whose labels match the loaded detector. A merged weights export uses
+the full class list; resume restores the new-class mapping if applicable.
+
+```sh
+python examples/yolo_load.py --weights ./best.pt coco8
+python examples/yolo_load.py --model Ultralytics/YOLO26n coco8
+python examples/yolo_load.py --model SPatel02/pothole-detection-yolo11 --filename best.pt potholes
+python examples/yolo_load.py --weights "$CHECKPOINT_ID" coco8
+python examples/yolo_load.py --resume "$CHECKPOINT_ID" warehouse
+```
+
 ### Output
 
 The archive contains `yolo.pt` with the merged weights and class names.
-Both scripts stream the signed URL without sending your account key to storage.
+All scripts stream the signed URL without sending your account key to storage.
 The SDK verifies the size and SHA-256 before writing `checkpoints/<id>.tar`.

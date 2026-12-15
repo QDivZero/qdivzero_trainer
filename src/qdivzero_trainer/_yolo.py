@@ -1,6 +1,12 @@
 """YOLO wire format; the shared client owns transport, sessions and checkpoints."""
 
+import hashlib
+import re
 from pathlib import Path
+from urllib.parse import quote
+from uuid import UUID
+
+import httpx
 
 try:
     from tinker import types
@@ -8,6 +14,68 @@ try:
     from tinker.proto.response_conv import deserialize_forward_backward_output
 except ImportError as exc:
     raise ImportError("YOLO requires Python 3.11+ and pip install 'qdivzero-trainer[yolo]'") from exc
+
+
+def download_hf(client, source, path):
+    """Fetch a public file at the revision selected by the gateway."""
+    repo, revision, filename = source["model"], source["revision"], source["filename"]
+    if (
+        not re.fullmatch(r"[\w.-]+/[\w.-]+", repo)
+        or not re.fullmatch(r"[a-f0-9]{40}", revision)
+        or not filename.endswith(".pt")
+        or any(p in {"", ".", ".."} for p in filename.split("/"))
+    ):
+        raise ValueError("invalid pinned YOLO source")
+    url = httpx.URL(f"https://huggingface.co/{repo}/resolve/{revision}/{quote(filename)}")
+    for _ in range(6):
+        if url.scheme != "https" or url.userinfo:
+            raise ValueError("insecure model URL")
+        # Build every hop from scratch so neither API keys nor cookies cross origins.
+        response = client.send(httpx.Request("GET", url), stream=True, auth=None, follow_redirects=False)
+        try:
+            if response.is_redirect:
+                url = url.join(response.headers["location"])
+                continue
+            if response.status_code != 200:
+                raise ValueError(f"model download returned HTTP {response.status_code}")
+            with path.open("wb") as file:
+                for block in response.iter_bytes(1024 * 1024):
+                    if file.tell() + len(block) > 512 << 20:
+                        raise ValueError("model exceeds 512 MiB")
+                    file.write(block)
+                if not file.tell():
+                    raise ValueError("empty model download")
+            return
+        finally:
+            response.close()
+    raise ValueError("too many model download redirects")
+
+
+def upload_weights(client, path):
+    with path.open("rb") as file:
+        def chunks():
+            while block := file.read(1024 * 1024):
+                client._heartbeat()
+                yield block
+
+        digest = hashlib.sha256()
+        for block in chunks():
+            digest.update(block)
+        size = file.tell()
+        file.seek(0)
+        grant = client._post(
+            "prepare_yolo_upload", model_id=client.model_id, size_bytes=size, sha256=digest.hexdigest()
+        )
+        upload_id = str(UUID(grant["id"]))
+        url = httpx.URL(grant["url"])
+        if url.scheme != "https" or url.userinfo or grant["headers"] != {"If-None-Match": "*"}:
+            raise ValueError("invalid upload grant")
+        headers = {**grant["headers"], "Content-Length": str(size)}
+        request = httpx.Request("PUT", url, headers=headers, content=chunks())
+        response = client._http.send(request, auth=None, follow_redirects=False)
+        if not response.is_success:
+            raise ValueError(f"model upload returned HTTP {response.status_code}")
+        return upload_id
 
 
 class Detector:
