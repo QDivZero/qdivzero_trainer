@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qdivzero-trainer"
+version = "0.1.0"
+description = "Python client for supervised training, layer replacement and quantization on QDivZero Trainer"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{name = "Valendra"}]
+dependencies = ["httpx>=0.27,<1"]
+classifiers = [
+    "Programming Language :: Python :: 3 :: Only",
+    "Operating System :: OS Independent",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Repository = "https://github.com/QDivZero/qdivzero_trainer"
+Issues = "https://github.com/QDivZero/qdivzero_trainer/issues"
+Changelog = "https://github.com/QDivZero/qdivzero_trainer/releases"
+
+[tool.setuptools.packages.find]
+where = ["src"]
