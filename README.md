@@ -136,6 +136,135 @@ with connect() as model:
     print(model.save("scores-epoch-3").id)
 ```
 
+## YOLO object detection from a dataset
+
+YOLO uses the managed gateway's **Tinker** interface. The `TrainingClient`
+above is for text models. Deploy **YOLO26n** as `detector` in the console
+and set `QDIVZERO_TRAINER_TOKEN` to your account API key. Run the shared
+setup and **one** example per fresh trainer session.
+
+```sh
+python -m pip install tinker==0.27.2 httpx
+```
+
+### Shared setup: read YOLO labels and train one epoch
+
+Pair `images/train/scene.jpg` with `labels/train/scene.txt`. Each line is
+`class_id center_x center_y width height`, with coordinates normalized
+to the image dimensions. Export **detection** labels, not segmentation
+polygons. This example expects at least one annotated object per image.
+
+```python
+import json
+import os
+from pathlib import Path
+
+import httpx
+import tinker
+from tinker import types
+
+gateway = "https://api.qdiv0.com"
+key = os.environ["QDIVZERO_TRAINER_TOKEN"]
+service = tinker.ServiceClient(base_url=gateway, api_key="tml-" + key)
+
+def detection(image, label, class_ids):
+    boxes, ids = [], []
+    for line in label.read_text().splitlines():
+        if not line.strip():
+            continue
+        cls, x, y, w, h = line.split()
+        ids.append(class_ids[int(cls)])
+        boxes.extend(map(float, (x, y, w, h)))
+    if not ids:
+        raise ValueError(f"No objects in {label}")
+    fmt = "png" if image.suffix.lower() == ".png" else "jpeg"
+    chunk = types.ImageChunk(data=image.read_bytes(), format=fmt)
+    return types.Datum(
+        model_input=types.ModelInput(chunks=[chunk]),
+        loss_fn_inputs={
+            "boxes": types.TensorData(data=boxes, dtype="float32", shape=[len(ids), 4]),
+            "class_ids": types.TensorData(data=ids, dtype="int64", shape=[len(ids)]),
+        },
+    )
+
+def train_detector(trainer, folder, class_ids, name):
+    root = Path(folder)
+    images = sorted(p for p in (root / "images/train").iterdir()
+                    if p.suffix.lower() in {".jpg", ".jpeg", ".png"})
+    if not images:
+        raise ValueError(f"No training images in {root}")
+    for image in images:
+        label = root / "labels/train" / f"{image.stem}.txt"
+        datum = detection(image, label, class_ids)
+        result = trainer.forward_backward([datum], "yolo_detection").result()
+        trainer.optim_step(types.AdamParams(learning_rate=1e-4)).result()
+        print(image.name, result.metrics["loss:mean"])
+    return trainer.save_state(name).result()
+```
+
+The gateway accepts up to eight images and **1 MiB per request**, including
+the labels and protocol overhead. The examples use one image per step.
+Resize or compress large images before uploading, preserving the aspect ratio.
+
+### Example 1: fine-tune the original COCO classes
+
+Unzip [COCO8](https://github.com/ultralytics/assets/releases/download/v0.0.0/coco8.zip)
+in your working directory. Its four training images use the same 80 class
+IDs as the COCO-pretrained YOLO26n, so no remapping is needed.
+
+```python
+trainer = service.create_lora_training_client(base_model="detector", rank=8)
+saved = train_detector(trainer, "coco8", {i: i for i in range(80)}, "coco8-epoch-1")
+print(saved.path)
+```
+
+### Example 2: add pallet and carton classes
+
+Use an unfused detector and a `warehouse` dataset with local IDs `0` for
+pallet and `1` for carton. For example, `warehouse/labels/train/scene.txt`
+could describe two objects in `warehouse/images/train/scene.jpg`:
+
+```text
+0 0.30 0.60 0.40 0.50
+1 0.75 0.35 0.20 0.25
+```
+
+Train only the new class outputs. The gateway appends new names after the
+original classes. Look up their actual IDs so local label `0` does not
+accidentally train the original `person` class.
+
+```python
+names = ["pallet", "carton"]
+trainer = service.create_lora_training_client(
+    base_model="detector", rank=8,
+    train_mlp=False, train_attn=False, train_unembed=False,
+    user_metadata={"yolo_new_classes": json.dumps(names)},
+)
+info = httpx.post(
+    gateway + "/api/v1/get_info", headers={"X-API-Key": "tml-" + key},
+    json={"model_id": trainer.model_id},
+).raise_for_status().json()
+classes = info["model_data"]["class_names"]
+mapping = {i: classes.index(name) for i, name in enumerate(names)}
+saved = train_detector(trainer, "warehouse", mapping, "warehouse-epoch-1")
+print(saved.path)
+```
+
+### Download either detector
+
+The archive contains `yolo.pt` with the merged weights and class names.
+Use the signed URL without sending your account key to storage.
+
+```python
+rest = service.create_rest_client()
+archive = rest.get_checkpoint_archive_url_from_tinker_path(saved.path).result()
+with httpx.stream("GET", archive.url, timeout=60) as response:
+    response.raise_for_status()
+    with Path("detector.tar").open("wb") as output:
+        for block in response.iter_bytes():
+            output.write(block)
+```
+
 ## Layer replacement
 
 Choose one operation per fresh trainer before training:
