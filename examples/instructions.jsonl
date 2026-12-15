@@ -1,0 +1,10 @@
+{"prompt":"Convert this order into JSON with item and quantity: two blue mugs.","response":"{\"item\":\"blue mug\",\"quantity\":2}"}
+{"prompt":"Convert this order into JSON with item and quantity: one pencil.","response":"{\"item\":\"pencil\",\"quantity\":1}"}
+{"prompt":"Convert this order into JSON with item and quantity: four notebooks.","response":"{\"item\":\"notebook\",\"quantity\":4}"}
+{"prompt":"Convert this order into JSON with item and quantity: three red chairs.","response":"{\"item\":\"red chair\",\"quantity\":3}"}
+{"prompt":"Convert this order into JSON with item and quantity: six tea spoons.","response":"{\"item\":\"tea spoon\",\"quantity\":6}"}
+{"prompt":"Convert this order into JSON with item and quantity: five white plates.","response":"{\"item\":\"white plate\",\"quantity\":5}"}
+{"prompt":"Convert this order into JSON with item and quantity: two green shirts.","response":"{\"item\":\"green shirt\",\"quantity\":2}"}
+{"prompt":"Convert this order into JSON with item and quantity: eight envelopes.","response":"{\"item\":\"envelope\",\"quantity\":8}"}
+{"prompt":"Convert this order into JSON with item and quantity: three yellow mugs.","response":"{\"item\":\"yellow mug\",\"quantity\":3}"}
+{"prompt":"Convert this order into JSON with item and quantity: seven black pens.","response":"{\"item\":\"black pen\",\"quantity\":7}"}

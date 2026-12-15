@@ -49,12 +49,46 @@ from the repository root.
 
 | Task | Dataset | Run |
 | --- | --- | --- |
+| [LLM instruction tuning (LoRA SFT)](examples/llm_sft.py) | [Prompt/response JSONL](examples/instructions.jsonl) | `python examples/llm_sft.py` |
+| [LLM reinforcement learning (GRPO)](examples/llm_grpo.py) | Generated arithmetic problems | `python examples/llm_grpo.py` |
 | [News classification](examples/ag_news.py) | Hugging Face AG News | `python examples/ag_news.py` |
 | [Score regression](examples/regression.py) | [Local CSV](examples/scores.csv) | `python examples/regression.py` |
 | [YOLO detection](examples/yolo_coco8.py) | COCO8 | `python examples/yolo_coco8.py coco8` |
 | [YOLO custom classes](examples/yolo_warehouse.py) | Pallet and carton labels | `python examples/yolo_warehouse.py warehouse` |
 
-Text examples fine-tune the output head and evaluate on held-out data.
+### Fine-tune a causal LLM
+
+Use Python 3.11+, `python -m pip install -e '.[llm]'` and a managed
+`Qwen/Qwen3-0.6B` trainer. The LLM examples keep the language modeling
+head and train LoRA adapters. The classification and regression examples
+instead replace the output head.
+
+```python
+from transformers import AutoTokenizer
+
+tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B", revision="c1899de289a04d12100db370d81485cdf75e47ca")
+prompt = tokenizer.apply_chat_template(
+    [{"role": "user", "content": "What is 3 + 4?"}],
+    tokenize=False, add_generation_prompt=True, enable_thinking=False,
+)
+with connect() as model:
+    model.open_model(task="llm", rank=8)
+    result = model.train_step(
+        tokens=[tokenizer.encode(prompt, add_special_tokens=False)],
+        labels=[tokenizer.encode("7", add_special_tokens=False) + [tokenizer.eos_token_id]],
+        learning_rate=1e-4,
+    )
+    print(result["loss"])
+    model.save("math-sft", download_to="./checkpoints")
+```
+
+For RL, [the GRPO example](examples/llm_grpo.py) samples groups of eight
+one-token answers using `model.score()`, checks each answer and updates
+the policy with group-relative advantages. See [training details and
+limitations](examples/README.md#llm-fine-tuning-with-lora).
+
+### YOLO
+
 YOLO uses the same client with the optional `yolo` extra (Python 3.11+).
 Install it with `python -m pip install -e '.[yolo]'` and point `connect()`
 at a managed detector. For custom classes, local IDs start at zero:
