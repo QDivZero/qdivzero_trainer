@@ -41,6 +41,101 @@ with connect() as model:
 The trainer accepts up to 128 sequences and 8192 tokens per step. Send
 one zero-based class index per sequence, or one numeric target for regression.
 
+## Fine-tuning from a dataset
+
+These are supervised **head-only** examples: the backbone is frozen and
+only the new output projection learns. Use a fresh managed trainer for
+each example. The examples use the `connect()` helper above with a trainer
+deployed from `Qwen/Qwen3-0.6B`. The gateway takes the trainer's name;
+the tokenizer takes the original Hugging Face model ID and revision.
+
+Install the extra libraries locally. Only token IDs and labels are sent
+to the trainer. The checkpoint examples require client 0.2.0 or later.
+
+```sh
+python -m pip install datasets transformers
+```
+
+Run this shared setup after defining `connect()`:
+
+```python
+from datasets import load_dataset
+from transformers import AutoTokenizer
+
+tokenizer = AutoTokenizer.from_pretrained(
+    "Qwen/Qwen3-0.6B", revision="c1899de289a04d12100db370d81485cdf75e47ca"
+)
+
+def batches(dataset, target, batch_size=8):
+    for start in range(0, len(dataset), batch_size):
+        rows = dataset[start:start + batch_size]
+        inputs = tokenizer(rows["text"], truncation=True, max_length=256, padding=False)
+        yield inputs["input_ids"], rows[target]
+```
+
+### Example 1: news classification with Hugging Face AG News
+
+Train on 256 articles and evaluate on 64 held-out examples. AG News
+labels are `0` World, `1` Sports, `2` Business and `3` Sci/Tech.
+
+```python
+news = load_dataset("fancyzhx/ag_news", revision="eb185aade064a813bc0b7f42de02595523103ca4")
+train = news["train"].shuffle(seed=42).select(range(256))
+test = news["test"].shuffle(seed=42).select(range(64))
+
+with connect() as model:
+    model.replace_layer("lm_head", type="classification", num_classes=4, pooling="mean")
+    for epoch in range(2):
+        total_loss = 0.0
+        for ids, labels in batches(train.shuffle(seed=epoch), "label"):
+            result = model.train_step(ids, labels, learning_rate=0.001)
+            total_loss += result["loss"] * len(labels)
+        print(f"epoch {epoch + 1}: loss={total_loss / len(train):.4f}")
+
+    correct = 0
+    for ids, labels in batches(test, "label"):
+        correct += sum(p == y for p, y in zip(model.predict(ids), labels, strict=True))
+    print(f"test accuracy: {correct / len(test):.1%}")
+    saved = model.save("ag-news-epoch-2", download_to="./checkpoints")
+    print(saved.id, saved.local_path)
+```
+
+### Example 2: predicting a score from a local CSV
+
+Create `scores.csv` with non-empty text and numeric scores. These rows
+demonstrate the input format; use a larger dataset for meaningful metrics.
+
+```csv
+text,score
+Delivery was fast and everything works,0.95
+The item arrived damaged,0.05
+Instructions were hard to follow,0.35
+Exactly what I needed,1.0
+It works but the packaging was poor,0.55
+The replacement never arrived,0.1
+Customer support solved my problem,0.85
+The experience was average,0.5
+```
+
+Run on a new trainer, reusing the shared setup:
+
+```python
+scores = load_dataset("csv", data_files="scores.csv", split="train")
+split = scores.train_test_split(test_size=0.25, seed=42)
+
+with connect() as model:
+    model.replace_layer("lm_head", type="regression", pooling="mean")
+    for epoch in range(3):
+        for ids, targets in batches(split["train"].shuffle(seed=epoch), "score", batch_size=2):
+            model.train_step(ids, targets, learning_rate=0.0001)
+
+    errors = []
+    for ids, targets in batches(split["test"], "score"):
+        errors.extend(abs(p - y) for p, y in zip(model.predict(ids), targets, strict=True))
+    print(f"test MAE: {sum(errors) / len(errors):.4f}")
+    print(model.save("scores-epoch-3").id)
+```
+
 ## Layer replacement
 
 Choose one operation per fresh trainer before training:
