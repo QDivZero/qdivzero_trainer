@@ -10,8 +10,11 @@ pip install qdivzero-trainer
 
 ## Train a classifier
 
-Use the **trainer endpoint** (without `/api/v1`), its dedicated bearer token
-and the exact model ID assigned to the deployment. Set `QDIVZERO_TRAINER_URL`,
+For the managed gateway use `https://api.qdiv0.com` (without `/api/v1`),
+your QDivZero account API key and the **training name** from the console.
+For a direct trainer tunnel use its local URL, dedicated bearer token and
+deployed model ID instead. Managed checkpoints require the gateway.
+Set `QDIVZERO_TRAINER_URL`,
 `QDIVZERO_TRAINER_TOKEN` and `QDIVZERO_BASE_MODEL` in your environment.
 The examples assume a causal LM with an `lm_head` projection.
 
@@ -82,6 +85,46 @@ Supported weight formats: `int8`, `fp8` (alias `fp8_e4m3`), `fp8_e5m2`,
 `nvfp4` (input width divisible by 16), and `bitnet` (ternary weights, input
 width divisible by four). Reported bytes cover the selected projections,
 including scales and biases. They do not measure peak GPU memory or latency.
+
+## Managed checkpoints (0.2.0)
+
+Use the gateway with checkpoint storage enabled. Each save needs a fresh
+name in the session. Save before PTQ to resume training, or after PTQ to
+preserve the packed inference model.
+
+```python
+with connect() as model:
+    model.replace_layer("lm_head", type="classification", num_classes=3)
+    model.train_step(tokens, [2, 0])
+    model.transform_layer("lm_head", dtype="int8")
+    checkpoint = model.save("int8-final", download_to="./models")
+    print(checkpoint.id, checkpoint.local_path)
+```
+
+Omit `download_to` for remote storage only. The optional local copy streams
+after the remote object and manifest are confirmed. If that copy fails,
+`CheckpointDownloadError.checkpoint` keeps the saved ID. After releasing
+the GPU, downloads still work with the same account:
+
+```python
+with connect() as client:
+    archive = client.download(checkpoint.id, "./models")
+    # Or consume one block at a time; exhaust the iterator for verification.
+    for block in client.stream(checkpoint.id):
+        print(len(block))
+```
+
+`download` atomically replaces `<id>.tar` after size and SHA-256 verification.
+These are native checkpoints (up to 4 GiB), not standalone model exports.
+Restore on a **fresh** managed session with matching model revision and
+layer settings, before prediction, transformation or training:
+
+```python
+with connect() as model:
+    model.replace_layer("lm_head", type="classification", num_classes=3)
+    model.load(checkpoint.id)
+    print(model.predict(tokens))
+```
 
 ## Errors and development
 
