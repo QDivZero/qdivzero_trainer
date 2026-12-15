@@ -1,0 +1,120 @@
+# Training examples
+
+Run commands from the repository root with Python 3.10+ and a managed
+trainer. Install the checkout and configure the account key and training name:
+
+```sh
+python -m pip install -e .
+export QDIVZERO_TRAINER_URL=https://api.qdiv0.com
+export QDIVZERO_BASE_MODEL=my-text-trainer
+```
+
+Set `QDIVZERO_TRAINER_TOKEN` to your QDivZero account API key in the environment.
+Each script starts a real training session. Stop the GPU in the console when finished.
+
+## Fine-tuning from a dataset
+
+These are supervised **head-only** examples: the backbone is frozen and
+only the new output projection learns. Use a fresh managed trainer for
+each example. Set `QDIVZERO_BASE_MODEL` to the name of a trainer
+deployed from `Qwen/Qwen3-0.6B`. The gateway takes the trainer's name;
+the tokenizer takes the original Hugging Face model ID and revision.
+
+Install the extra libraries locally. Only token IDs and labels are sent
+to the trainer. The checkpoint examples require client 0.2.0 or later.
+
+```sh
+python -m pip install datasets transformers
+```
+
+Shared tokenizer and batching: [`_text.py`](_text.py).
+
+### Example 1: news classification with Hugging Face AG News
+
+```sh
+python examples/ag_news.py
+```
+
+Train on 256 articles and evaluate on 64 held-out examples. AG News
+labels are `0` World, `1` Sports, `2` Business and `3` Sci/Tech.
+
+### Example 2: predicting a score from a local CSV
+
+Use the included [scores.csv](scores.csv) or create a CSV with non-empty text and numeric scores. These rows
+demonstrate the input format; use a larger dataset for meaningful metrics.
+
+```csv
+text,score
+Delivery was fast and everything works,0.95
+The item arrived damaged,0.05
+Instructions were hard to follow,0.35
+Exactly what I needed,1.0
+It works but the packaging was poor,0.55
+The replacement never arrived,0.1
+Customer support solved my problem,0.85
+The experience was average,0.5
+```
+
+```sh
+python examples/regression.py  # bundled scores.csv
+python examples/regression.py /path/to/your.csv  # alternative dataset
+```
+
+## YOLO object detection from a dataset
+
+YOLO uses the same `TrainingClient` and requires Python 3.11+ for the
+optional image encoder. Deploy **YOLO26n** as `detector` in the console
+and set `QDIVZERO_BASE_MODEL=detector`. Run **one** example per fresh trainer session.
+
+```sh
+python -m pip install -e '.[yolo]'
+export QDIVZERO_BASE_MODEL=detector
+```
+
+### Dataset layout for both detectors
+
+[`_yolo.py`](_yolo.py) pairs each image with its labels. Each script trains
+for one epoch and downloads the checkpoint.
+
+Pair `images/train/scene.jpg` with `labels/train/scene.txt`. Each line is
+`class_id center_x center_y width height`, with coordinates normalized
+to the image dimensions. Export **detection** labels, not segmentation
+polygons. This example expects at least one annotated object per image.
+
+The gateway accepts up to eight images and **1 MiB per request**, including
+the labels and protocol overhead. The examples use one image per step.
+Resize or compress large images before uploading, preserving the aspect ratio.
+
+### Example 1: fine-tune the original COCO classes
+
+```sh
+python examples/yolo_coco8.py
+```
+
+Unzip [COCO8](https://github.com/ultralytics/assets/releases/download/v0.0.0/coco8.zip)
+in your working directory. Its four training images use the same 80 class
+IDs as the COCO-pretrained YOLO26n, so no remapping is needed.
+
+### Example 2: add pallet and carton classes
+
+```sh
+python examples/yolo_warehouse.py
+```
+
+Use an unfused detector and a `warehouse` dataset with local IDs `0` for
+pallet and `1` for carton. For example, `warehouse/labels/train/scene.txt`
+could describe two objects in `warehouse/images/train/scene.jpg`:
+
+```text
+0 0.30 0.60 0.40 0.50
+1 0.75 0.35 0.20 0.25
+```
+
+Train only the new class outputs. The gateway appends new names after the
+original classes. The SDK maps local IDs to the new outputs automatically.
+
+### Output
+
+The archive contains `yolo.pt` with the merged weights and class names.
+Both scripts stream the signed URL without sending your account key to storage.
+The SDK verifies the size and SHA-256 before writing `checkpoints/<id>.tar`.
