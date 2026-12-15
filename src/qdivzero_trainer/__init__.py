@@ -44,6 +44,7 @@ class TrainingClient:
         self._session = None
         self._heartbeat_at = 0.0
         self._detector = None
+        self._llm = None
         self._load_failed = False
         self._source_selected = False
 
@@ -89,12 +90,24 @@ class TrainingClient:
         return self._create("replace_layer", replacement=replacement)
 
     def open_model(self, *, task: str = "text", new_classes: list[str] | None = None,
-                   model: str | None = None, filename: str | None = None):
+                   model: str | None = None, filename: str | None = None, rank: int | None = None):
         """Open the deployed model. YOLO labels index new_classes when supplied."""
         if self.model_id is not None:
             raise RuntimeError("this client already has a model")
         if filename is not None and not model:
             raise ValueError("filename requires a Hugging Face model")
+        if task == "llm":
+            from . import _llm
+
+            rank = 8 if rank is None else rank
+            if type(rank) is not int or not 1 <= rank <= 32 or new_classes is not None or model is not None:
+                raise ValueError("LLM training requires a deployed trainer and LoRA rank 1–32")
+            self._create("create_model", lora_config={"rank": rank, "train_mlp": True,
+                                                      "train_attn": True, "train_unembed": False})
+            self._llm = _llm
+            return self
+        if rank is not None:
+            raise ValueError("rank requires task='llm'")
         if task == "yolo":
             from ._yolo import Detector, download_hf
 
@@ -115,7 +128,7 @@ class TrainingClient:
             self._source_selected = model is not None
             return self
         if task != "text" or new_classes is not None or model is not None:
-            raise ValueError("use task='text' or task='yolo' (optionally with new_classes)")
+            raise ValueError("use task='text', 'llm' or 'yolo' (optionally with new_classes)")
         return self._create("create_model", model_role="supervised", lora_config={"rank": 0})
 
     def _open_detector(self, detector):
@@ -154,10 +167,31 @@ class TrainingClient:
         self._sequence += 1
         return self._submit(operation, model_id=self.model_id, seq_id=self._sequence, **payload)
 
+    def _forward_backward(self, body):
+        self._heartbeat()
+        self._sequence += 1
+        request = self._http.post("forward_backward", content=body,
+                                  headers={"Content-Type": "application/x-protobuf"})
+        return self._wait(request.raise_for_status().json()["request_id"]).content
+
+    def score(self, tokens: list[list[int]], labels: list[list[int]]) -> list[list[float]]:
+        """Return log probabilities per completion token without an optimizer step."""
+        if self._llm is None:
+            raise RuntimeError("score requires open_model(task='llm')")
+        return self._llm.run(self, tokens, labels, score_only=True)
+
     def train_step(self, tokens: list[list[int]] | None = None,
-                   labels: list[int | float] | list[list[tuple[int, float, float, float, float]]] | None = None, *,
-                   images: list[bytes | str | Path] | None = None, learning_rate: float = 1e-3):
-        """Train on tokens or images. YOLO labels are per-image lists of (class, cx, cy, w, h)."""
+                   labels: list[int | float] | list[list[int]] | list[list[tuple[int, float, float, float, float]]] | None = None, *,
+                   images: list[bytes | str | Path] | None = None, learning_rate: float = 1e-3,
+                   logprobs: list[list[float]] | None = None, advantages: list[list[float]] | None = None):
+        """LLM labels are completion tokens. Pass old logprobs and advantages together for PPO."""
+        if self._llm is not None:
+            if images is not None or not math.isfinite(learning_rate) or learning_rate <= 0:
+                raise ValueError("LLM training requires text and a positive finite learning rate")
+            return self._llm.run(self, tokens, labels, learning_rate=learning_rate,
+                                 logprobs=logprobs, advantages=advantages)
+        if logprobs is not None or advantages is not None:
+            raise ValueError("policy updates require task='llm'")
         if self._detector is not None:
             if self._load_failed:
                 raise RuntimeError("model load failed; start a fresh session")
@@ -166,12 +200,7 @@ class TrainingClient:
             if not math.isfinite(learning_rate) or learning_rate <= 0:
                 raise ValueError("learning_rate must be positive and finite")
             body = self._detector.encode(self.model_id, self._sequence + 1, images, labels)
-            self._heartbeat()
-            self._sequence += 1
-            request = self._http.post("forward_backward", content=body,
-                                      headers={"Content-Type": "application/x-protobuf"})
-            response = self._wait(request.raise_for_status().json()["request_id"])
-            loss = self._detector.loss(response.content)
+            loss = self._detector.loss(self._forward_backward(body))
             self._model_request("optim_step", adam_params={"learning_rate": learning_rate})
             return {"loss": loss}
         if images is not None or tokens is None or labels is None:
@@ -181,16 +210,16 @@ class TrainingClient:
 
     def transform_layer(self, name: str, *, dtype: str, mode: str = "ptq"):
         """Enable weight-only QAT or permanently finalize training for packed PTQ."""
-        if self._detector is not None:
-            raise RuntimeError("transform_layer requires a text model")
+        if self._detector is not None or self._llm is not None:
+            raise RuntimeError("transform_layer requires a supervised text model")
         if self.model_id is None:
             self.open_model()
         return self._model_request("transform_layer", transform={"name": name, "dtype": dtype, "mode": mode})
 
     def predict(self, tokens: list[list[int]]) -> list[int | float]:
         """Return one class index or regression value per unpadded sequence."""
-        if self._detector is not None:
-            raise RuntimeError("predict requires a text model")
+        if self._detector is not None or self._llm is not None:
+            raise RuntimeError("predict requires a supervised text model")
         return self._model_request("layer_predict", tokens=tokens)["predictions"]
 
     def save(self, name: str, *, download_to: str | Path | None = None) -> Checkpoint:
@@ -210,6 +239,8 @@ class TrainingClient:
 
     def load(self, checkpoint_id: str | Path, *, resume: bool = False) -> None:
         """Load managed state or a local YOLO .pt. Set resume for YOLO optimizer state."""
+        if self._llm is not None:
+            raise RuntimeError("LoRA LLM checkpoints support saving and downloading only")
         if self._sequence or self._source_selected or self._load_failed:
             raise RuntimeError("load must be the first operation on a fresh model")
         path = Path(checkpoint_id) if str(checkpoint_id).lower().endswith(".pt") else None

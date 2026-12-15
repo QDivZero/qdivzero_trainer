@@ -12,7 +12,67 @@ export QDIVZERO_BASE_MODEL=my-text-trainer
 Set `QDIVZERO_TRAINER_TOKEN` to your QDivZero account API key in the environment.
 Each script starts a real training session. Stop the GPU in the console when finished.
 
-## Fine-tuning from a dataset
+## LLM fine-tuning with LoRA
+
+Use Python 3.11+ and a fresh managed trainer deployed from `Qwen/Qwen3-0.6B`
+for **each** run. The scripts use the matching tokenizer and disable thinking.
+Install from the repository root:
+
+```sh
+python -m pip install -e '.[llm]'
+```
+
+### Supervised fine-tuning (SFT)
+
+```sh
+python examples/llm_sft.py
+# Or supply your own prompt/response pairs:
+python examples/llm_sft.py orders.jsonl
+```
+
+[llm_sft.py](llm_sft.py) teaches a chat model to turn order descriptions
+into JSON. [instructions.jsonl](instructions.jsonl) contains ten examples
+for a small smoke run. Use one JSON object per line, for example:
+
+```json
+{"prompt":"Convert this order into JSON with item and quantity: two mugs.","response":"{\"item\":\"mug\",\"quantity\":2}"}
+```
+
+The final two rows are held out. The script trains for three epochs, masking
+the prompt and supervising the response plus the end-of-turn token. It reports
+mean negative log likelihood (NLL) per response token before training and
+after each epoch. Lower held-out NLL means the model assigns higher probability
+to the reference responses. Use more data for a meaningful evaluation.
+
+### Reinforcement learning with verifiable rewards (GRPO)
+
+```sh
+python examples/llm_grpo.py
+```
+
+[llm_grpo.py](llm_grpo.py) generates addition problems modulo four. The
+gateway supports scoring but not free-form generation, so each action is a
+single digit from `0` to `3`. No external model or labeled dataset is needed.
+
+1. `model.score()` returns per-token log probabilities from the current policy.
+   The example normalizes the four scores and samples eight answers with replacement.
+2. The reward is 1 for the correct digit and 0 otherwise. Subtract the group
+   mean and divide by its population standard deviation. Skip constant rewards.
+3. Pass the sampled tokens, original log probabilities and normalized advantages
+   to `train_step`. This uses the PPO loss with group-relative advantages,
+   one update per fresh group, no critic and no reference KL penalty.
+4. Compare the mean probability of the correct digit on four held-out prompts
+   before and after the run. This metric is conditional on the four choices.
+
+The single update matters: the choice normalization term cancels at the
+sampling policy because advantages sum to zero. Do not reuse the batch for
+multiple optimizer steps with these full-vocabulary log probabilities.
+
+Both scripts save the adapter checkpoint remotely and stream a verified copy
+to `./checkpoints`. Managed LLM LoRA checkpoints currently support saving
+and downloading, not `model.load()`.
+
+## Fine-tuning a classification or regression head
 
 These are supervised **head-only** examples: the backbone is frozen and
 only the new output projection learns. Use a fresh managed trainer for
