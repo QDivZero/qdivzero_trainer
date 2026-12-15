@@ -1,6 +1,8 @@
 """Python client for QDivZero Trainer."""
 
 import hashlib
+import json
+import math
 import tempfile
 import time
 from collections.abc import Iterator
@@ -41,6 +43,7 @@ class TrainingClient:
         self._sequence = 0
         self._session = None
         self._heartbeat_at = 0.0
+        self._detector = None
 
     def __enter__(self):
         return self
@@ -62,24 +65,43 @@ class TrainingClient:
     def _submit(self, operation, **payload):
         self._heartbeat()
         request_id = self._post(operation, **payload)["request_id"]
+        return self._wait(request_id).json()
+
+    def _wait(self, request_id):
         deadline = time.monotonic() + self._timeout
         while time.monotonic() < deadline:
             self._heartbeat()
             response = self._http.post("retrieve_future", json={"request_id": request_id})
             if response.status_code != 408:
-                return response.raise_for_status().json()
+                return response.raise_for_status()
         raise TimeoutError(f"request {request_id} may still be running")
 
     def replace_layer(self, name: str, *, type: str, num_classes: int | None = None,
                       out_features: int | None = None, pooling: str = "last_token",
                       freeze_backbone: bool = True):
         """Create a fresh supervised model and wait for its optimizer to be ready."""
-        replacement = dict(name=name, type=type, num_classes=num_classes, out_features=out_features,
-                           pooling=pooling, freeze_backbone=freeze_backbone)
+        replacement = {
+            "name": name, "type": type, "num_classes": num_classes, "out_features": out_features,
+            "pooling": pooling, "freeze_backbone": freeze_backbone,
+        }
         return self._create("replace_layer", replacement=replacement)
 
-    def open_model(self):
-        """Open the deployed causal LM without reinitializing any layers."""
+    def open_model(self, *, task: str = "text", new_classes: list[str] | None = None):
+        """Open the deployed model. YOLO labels index new_classes when supplied."""
+        if task == "yolo":
+            from ._yolo import Detector
+
+            detector = Detector(new_classes)
+            train_base = not new_classes
+            metadata = {"yolo_new_classes": json.dumps(new_classes)} if new_classes else {}
+            self._create("create_model", user_metadata=metadata, lora_config={
+                "rank": 8, "train_mlp": train_base, "train_attn": train_base, "train_unembed": train_base,
+            })
+            self._detector = detector
+            detector.bind(self._post("get_info", model_id=self.model_id)["model_data"])
+            return self
+        if task != "text" or new_classes is not None:
+            raise ValueError("use task='text' or task='yolo' (optionally with new_classes)")
         return self._create("create_model", model_role="supervised", lora_config={"rank": 0})
 
     def _create(self, operation, **payload):
@@ -103,19 +125,41 @@ class TrainingClient:
         self._sequence += 1
         return self._submit(operation, model_id=self.model_id, seq_id=self._sequence, **payload)
 
-    def train_step(self, tokens: list[list[int]], labels: list[int | float], *, learning_rate: float = 1e-3):
-        """Run one optimizer step and return mean loss and pre-update predictions."""
-        batch = dict(tokens=tokens, labels=labels, learning_rate=learning_rate)
+    def train_step(self, tokens: list[list[int]] | None = None,
+                   labels: list[int | float] | list[list[tuple[int, float, float, float, float]]] | None = None, *,
+                   images: list[bytes | str | Path] | None = None, learning_rate: float = 1e-3):
+        """Train on tokens or images. YOLO labels are per-image lists of (class, cx, cy, w, h)."""
+        if self._detector is not None:
+            if tokens is not None or not images or not labels:
+                raise ValueError("YOLO requires images and labels")
+            if not math.isfinite(learning_rate) or learning_rate <= 0:
+                raise ValueError("learning_rate must be positive and finite")
+            body = self._detector.encode(self.model_id, self._sequence + 1, images, labels)
+            self._heartbeat()
+            self._sequence += 1
+            request = self._http.post("forward_backward", content=body,
+                                      headers={"Content-Type": "application/x-protobuf"})
+            response = self._wait(request.raise_for_status().json()["request_id"])
+            loss = self._detector.loss(response.content)
+            self._model_request("optim_step", adam_params={"learning_rate": learning_rate})
+            return {"loss": loss}
+        if images is not None or tokens is None or labels is None:
+            raise ValueError("text training requires tokens and labels")
+        batch = {"tokens": tokens, "labels": labels, "learning_rate": learning_rate}
         return self._model_request("layer_step", batch=batch)
 
     def transform_layer(self, name: str, *, dtype: str, mode: str = "ptq"):
         """Enable weight-only QAT or permanently finalize training for packed PTQ."""
+        if self._detector is not None:
+            raise RuntimeError("transform_layer requires a text model")
         if self.model_id is None:
             self.open_model()
-        return self._model_request("transform_layer", transform=dict(name=name, dtype=dtype, mode=mode))
+        return self._model_request("transform_layer", transform={"name": name, "dtype": dtype, "mode": mode})
 
     def predict(self, tokens: list[list[int]]) -> list[int | float]:
         """Return one class index or regression value per unpadded sequence."""
+        if self._detector is not None:
+            raise RuntimeError("predict requires a text model")
         return self._model_request("layer_predict", tokens=tokens)["predictions"]
 
     def save(self, name: str, *, download_to: str | Path | None = None) -> Checkpoint:
@@ -135,6 +179,8 @@ class TrainingClient:
 
     def load(self, checkpoint_id: str) -> None:
         """Restore into a freshly opened model with the same architecture."""
+        if self._detector is not None:
+            raise RuntimeError("YOLO checkpoints are downloadable exports, not resumable sessions")
         if self._sequence:
             raise RuntimeError("load must be the first operation on a fresh model")
         checkpoint_id = str(UUID(checkpoint_id))
